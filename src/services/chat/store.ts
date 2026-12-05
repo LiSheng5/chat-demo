@@ -13,6 +13,9 @@ import {
 } from '../attachments.js'
 import { executeClientTool } from '../memory/execute.js'
 import { MAX_TOOL_ROUNDS } from '../memory/limits.js'
+import { buildSystem } from '../memory/prompt.js'
+import { ensureMemoryLoaded, getMemoryFiles } from '../memory/store.js'
+import { MEMORY_TOOLS } from '../memory/tools.js'
 import { useSettings } from '../settings.js'
 import { appendBranch, getVisibleMessages, normalizeSession, selectVersion } from './branches.js'
 import * as db from './db.js'
@@ -65,6 +68,33 @@ const serverTools = (search: boolean): CreateMessageRequest['tools'] => {
     tools.push({ type: 'deepseek_web_search', name: 'deepseek_web_search' })
   }
   return tools
+}
+
+/**
+ * 本次请求的 system 与 tools：只有记忆开启且不是续写时才注入规则与记忆工具，否则请求与改动前逐字相同。
+ * 客户端工具与 deepseek_web_search 同时声明时服务端要求开启思考模式，否则本次不声明记忆工具；
+ * 读取记忆失败也按"记忆关闭"处理，不让回复因此失败。
+ */
+const memoryRequest = async (initial: AssistantMessage, prefix?: AssistantMessage) => {
+  const base = { system: SYSTEM_PROMPT, tools: serverTools(initial.search ?? false) }
+  if (!useSettings.getState().memoryEnabled || prefix) {
+    return base
+  }
+  if (initial.search && !initial.thinking) {
+    // eslint-disable-next-line no-console
+    console.warn(
+      '[memory] 智能搜索开启且未开启深度思考时服务端不接受客户端工具，本次不声明记忆工具'
+    )
+    return base
+  }
+  if (!(await ensureMemoryLoaded())) {
+    return base
+  }
+  const { memorySensitive } = useSettings.getState()
+  return {
+    system: buildSystem(SYSTEM_PROMPT, getMemoryFiles(), { sensitive: memorySensitive }),
+    tools: [...base.tools, ...MEMORY_TOOLS],
+  }
 }
 
 /** 允许自动补标题的请求；手动重命名后取消本轮标题写入，包含主动清空标题的情况。 */
@@ -1028,12 +1058,13 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           latestReminder
         )
         // 全部轮次复用同一个 system 与 tools，保证缓存前缀一致。
+        const { system, tools } = await memoryRequest(initial, prepared.prefix)
         const body: Omit<CreateMessageRequest, 'messages'> = {
           model: initial.model ?? MODEL,
-          system: SYSTEM_PROMPT,
+          system,
           thinking: { type: initial.thinking ? 'enabled' : 'disabled' },
           safety_check: SAFETY_CHECK,
-          tools: serverTools(initial.search ?? false),
+          tools,
           ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
         }
         /** 已执行过工具的轮数；超过上限后只回错误结果，再发最后一次请求收尾 */
