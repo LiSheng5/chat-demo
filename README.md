@@ -34,6 +34,7 @@ The output is written to `dist/`. Deploy it to a static web server or open `dist
 - Upload, paste, or drag and drop attachments; use voice input and read replies aloud. A live audio spectrum appears in the first row of the input area while recording on mobile.
 - Markdown, syntax highlighting, KaTeX math, and Mermaid diagrams.
 - Simplified Chinese and English, light and dark themes, mobile layouts, location settings, and chat history import and export.
+- Optional cross-conversation memory (off by default): the assistant reads and writes stable facts you state yourself on demand, and you can toggle, pause, inspect, delete, or reset it in Settings → Memory.
 
 ## Data and storage
 
@@ -42,6 +43,8 @@ Your API key and settings are stored in the browser's localStorage. Conversation
 History import and export in Settings use ZIP archives. After confirmation and successful validation, importing replaces all local conversations and attachments. Exports include conversations and locally available original images, but exclude API keys, settings, and original non-image attachments. See the [history import/export documentation (Chinese)](src/services/chat/history/README.md) for the archive format and preservation details.
 
 Settings → Data → Delete all chats clears all local conversations, original attachments, and unsent drafts after confirmation. It stops ongoing replies and returns to a new chat. Your API key and settings are preserved; files already uploaded to the API service are not deleted.
+
+Memory in Settings → Memory is off by default. When enabled, what the assistant remembers is stored in local IndexedDB and sent to the configured API service through the system prompt and tool calls; the model may issue one or more extra memory reads or writes before answering, so replies can be slightly slower and use slightly more tokens. Memory is not included in history exports, and deleting or importing chats does not affect it. You can pause, inspect, delete, or reset memory in Settings → Memory.
 
 ## Development
 
