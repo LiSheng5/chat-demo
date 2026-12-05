@@ -1,5 +1,5 @@
 import clsx from 'clsx'
-import { useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   IconDarkOutline16,
   IconDataOutline16,
@@ -8,6 +8,7 @@ import {
   IconLightOutline16,
   IconLoadingOutline16,
   IconSettingsOutline16,
+  IconThinkOutline16,
   IconUploadOutline14,
 } from '../base/icons.js'
 import {
@@ -16,13 +17,17 @@ import {
   exportHistory,
   importHistory,
 } from '../../services/chat/backup.js'
+import * as db from '../../services/chat/db.js'
 import { useIsMobile } from '../../app/viewport.js'
 import { useChatStore } from '../../services/chat/store.js'
+import { afterMemoryWrite, reloadMemory, useMemory } from '../../services/memory/store.js'
 import { regionCodes, getRegionName, provinces } from '../../services/location.js'
 import {
   isChineseBrowser,
   setLocale,
   setLocation,
+  setMemoryEnabled,
+  setMemorySensitive,
   setThemePreference,
   setTtsVoice,
   useSettings,
@@ -32,6 +37,7 @@ import { useTranslate, type TranslationKey, type TranslationMessage } from '../.
 import { Button } from '../base/Button.js'
 import { Modal } from '../base/Modal.js'
 import { Select } from '../base/Select.js'
+import { Switch } from '../base/Switch.js'
 import { showToast } from '../base/toastState.js'
 import { ApiKeyConfirm, ApiKeyField, useApiKeyEditor } from './ApiKeyField.js'
 import { closeSettings, useSettingsDialog, type SettingsSection } from './settingsDialogState.js'
@@ -53,6 +59,7 @@ const sections: { value: SettingsSection; label: TranslationKey; icon: ReactNode
     label: 'settingDialogAsideGeneralOptionLabel',
     icon: <IconSettingsOutline16 />,
   },
+  { value: 'memory', label: 'memorySectionLabel', icon: <IconThinkOutline16 /> },
   { value: 'data', label: 'settingDialogAsideDataOptionLabel', icon: <IconDataOutline16 /> },
 ]
 
@@ -107,6 +114,8 @@ const SettingsContent = ({
               <TtsVoiceSetting />
               <LocationSetting />
             </>
+          ) : section === 'memory' ? (
+            <MemorySettings />
           ) : (
             <>
               <ApiKeyField editor={apiKeyEditor} />
@@ -606,5 +615,307 @@ const ExportHistory = ({ disabled }: { disabled: boolean }) => {
         </Button>
       }
     />
+  )
+}
+
+/** 「记忆」分组：生成记忆与敏感话题两个开关，以及记忆文件管理入口 */
+const MemorySettings = () => {
+  const t = useTranslate()
+  const memoryEnabled = useSettings((state) => state.memoryEnabled)
+  const memorySensitive = useSettings((state) => state.memorySensitive)
+  const search = useSettings((state) => state.search)
+  const thinking = useSettings((state) => state.thinking)
+  const files = useMemory((state) => state.files)
+  const [turningOff, setTurningOff] = useState(false)
+  const [managing, setManaging] = useState(false)
+  // 客户端工具与智能搜索同时声明时服务端要求开启思考模式，否则本次不声明记忆工具。
+  const needsThinking = search && !thinking
+  return (
+    <>
+      <SettingCell
+        label={t('memoryGenerate')}
+        description={
+          needsThinking
+            ? `${t('memoryGenerateDescription')}${t('memoryGenerateSearchHint')}`
+            : t('memoryGenerateDescription')
+        }
+        status={null}
+        action={
+          <Switch
+            aria-label={t('memoryGenerate')}
+            checked={memoryEnabled}
+            onChange={(checked) => {
+              if (checked) {
+                setMemoryEnabled(true)
+              } else if (files.length > 0) {
+                // 已有记忆时先让用户选择暂停还是重置
+                setTurningOff(true)
+              } else {
+                setMemoryEnabled(false)
+              }
+            }}
+          />
+        }
+      />
+      <SettingCell
+        label={t('memorySensitive')}
+        description={t('memorySensitiveDescription')}
+        status={null}
+        action={
+          <Switch
+            aria-label={t('memorySensitive')}
+            checked={memorySensitive}
+            disabled={!memoryEnabled}
+            onChange={setMemorySensitive}
+          />
+        }
+      />
+      <SettingCell
+        label={t('memoryFiles')}
+        description={t('memoryFilesDescription')}
+        status={null}
+        action={
+          <Button
+            variant="outlined"
+            size="m"
+            className={styles.cellButton}
+            onClick={() => setManaging(true)}
+          >
+            {t('memoryManage')}
+          </Button>
+        }
+      />
+      {turningOff ? <TurnOffMemoryDialog onClose={() => setTurningOff(false)} /> : null}
+      {managing ? <MemoryFilesDialog onClose={() => setManaging(false)} /> : null}
+    </>
+  )
+}
+
+/** 关闭记忆时选择暂停或重置；重置失败不改任何设置 */
+const TurnOffMemoryDialog = ({ onClose }: { onClose: () => void }) => {
+  const t = useTranslate()
+  const [choice, setChoice] = useState<'pause' | 'reset'>('pause')
+  const [busy, setBusy] = useState(false)
+
+  const confirm = async () => {
+    if (busy) {
+      return
+    }
+    if (choice === 'pause') {
+      setMemoryEnabled(false)
+      onClose()
+      return
+    }
+    setBusy(true)
+    try {
+      await db.clearMemories()
+      await afterMemoryWrite()
+      setMemoryEnabled(false)
+      setMemorySensitive(false)
+      showToast({ key: 'memoryResetDone' })
+      onClose()
+    } catch {
+      showToast({ key: 'memoryResetFailed', type: 'error' })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const options = [
+    { value: 'pause' as const, label: t('memoryPause'), description: t('memoryPauseDescription') },
+    { value: 'reset' as const, label: t('memoryReset'), description: t('memoryResetDescription') },
+  ]
+  return (
+    <Modal
+      title={t('memoryTurnOffTitle')}
+      className={styles.deleteConfirm}
+      onClose={() => {
+        if (!busy) {
+          onClose()
+        }
+      }}
+      footer={
+        <div className={styles.deleteActions} aria-busy={busy}>
+          <Button
+            variant="outlined"
+            autoFocus
+            disabled={busy}
+            onClick={() => {
+              if (!busy) {
+                onClose()
+              }
+            }}
+          >
+            {t('cancel')}
+          </Button>
+          <Button
+            variant={choice === 'reset' ? 'danger' : 'primary'}
+            disabled={busy}
+            onClick={() => void confirm()}
+          >
+            {t(choice === 'reset' ? 'memoryReset' : 'memoryPause')}
+          </Button>
+        </div>
+      }
+    >
+      <div role="radiogroup" aria-label={t('memoryTurnOffTitle')} className={styles.memoryOptions}>
+        {options.map((option) => (
+          <button
+            key={option.value}
+            type="button"
+            role="radio"
+            aria-checked={choice === option.value}
+            className={clsx(
+              styles.memoryOption,
+              choice === option.value && styles.memoryOptionSelected
+            )}
+            onClick={() => setChoice(option.value)}
+          >
+            <span className={styles.label}>{option.label}</span>
+            <span className={styles.description}>{option.description}</span>
+          </button>
+        ))}
+      </div>
+    </Modal>
+  )
+}
+
+/** 记忆文件管理：查看文件与条目、删除单条或整个文件；暂停状态下仍可查看与删除 */
+const MemoryFilesDialog = ({ onClose }: { onClose: () => void }) => {
+  const t = useTranslate()
+  const locale = useSettings((state) => state.locale)
+  const files = useMemory((state) => state.files)
+  const [expanded, setExpanded] = useState<string | null>(null)
+  const [pending, setPending] = useState<{ path: string; id?: string } | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  // 打开时重新读取，其他标签页的写入也会通过广播同步
+  useEffect(() => {
+    void reloadMemory()
+  }, [])
+
+  const confirmDelete = async () => {
+    if (!pending || busy) {
+      return
+    }
+    setBusy(true)
+    try {
+      if (pending.id) {
+        await db.deleteMemoryLine(pending.path, pending.id)
+      } else {
+        await db.deleteMemoryFile(pending.path)
+      }
+      await afterMemoryWrite()
+      setPending(null)
+    } catch {
+      showToast({ key: 'memoryDeleteFailed', type: 'error' })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <>
+      <Modal
+        title={t('memoryFiles')}
+        className={styles.memoryDialog}
+        onClose={onClose}
+        footer={
+          <div className={styles.deleteActions}>
+            <Button variant="outlined" autoFocus onClick={onClose}>
+              {t('close')}
+            </Button>
+          </div>
+        }
+      >
+        {files.length === 0 ? (
+          <div className={styles.description}>{t('memoryEmpty')}</div>
+        ) : (
+          <div className={styles.memoryFiles}>
+            {files.map((file) => (
+              <div key={file.path} className={styles.memoryFile}>
+                <div className={styles.memoryFileHeader}>
+                  <button
+                    type="button"
+                    className={styles.memoryFileToggle}
+                    aria-expanded={expanded === file.path}
+                    onClick={() => setExpanded(expanded === file.path ? null : file.path)}
+                  >
+                    <span className={styles.label}>{file.path}</span>
+                    <span className={styles.description}>
+                      {file.description} · {t('memoryLineCount', { count: file.lines.length })} ·{' '}
+                      {new Date(file.updatedAt).toLocaleString(locale)}
+                    </span>
+                  </button>
+                  <Button
+                    variant="dangerOutlined"
+                    size="s"
+                    onClick={() => setPending({ path: file.path })}
+                  >
+                    {t('memoryDeleteFile')}
+                  </Button>
+                </div>
+                {expanded === file.path ? (
+                  <div className={styles.memoryLines}>
+                    {file.lines.map((line) => (
+                      <div key={line.id} className={styles.memoryLine}>
+                        <span className={styles.memoryLineText}>
+                          {line.text}
+                          {line.sensitive ? (
+                            <span className={styles.memoryBadge}>{t('memorySensitiveBadge')}</span>
+                          ) : null}
+                        </span>
+                        <Button
+                          variant="dangerOutlined"
+                          size="s"
+                          aria-label={t('memoryDeleteLine')}
+                          onClick={() => setPending({ path: file.path, id: line.id })}
+                        >
+                          {t('delete')}
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        )}
+      </Modal>
+      {pending ? (
+        <Modal
+          title={pending.id ? t('memoryDeleteLine') : t('memoryDeleteFile')}
+          className={styles.deleteConfirm}
+          onClose={() => {
+            if (!busy) {
+              setPending(null)
+            }
+          }}
+          footer={
+            <div className={styles.deleteActions} aria-busy={busy}>
+              <Button
+                variant="outlined"
+                autoFocus
+                disabled={busy}
+                onClick={() => {
+                  if (!busy) {
+                    setPending(null)
+                  }
+                }}
+              >
+                {t('cancel')}
+              </Button>
+              <Button variant="danger" disabled={busy} onClick={() => void confirmDelete()}>
+                {t('delete')}
+              </Button>
+            </div>
+          }
+        >
+          {pending.id
+            ? t('memoryDeleteLineConfirm')
+            : t('memoryDeleteFileConfirm', { path: pending.path })}
+        </Modal>
+      ) : null}
+    </>
   )
 }
