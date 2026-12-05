@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import { getAbortReason, throwIfAborted } from '../../utils/abort.js'
 import { createId } from '../../utils/id.js'
 import { ApiError, streamMessage } from '../api/client.js'
-import type { ChatModel, CreateMessageRequest } from '../api/types.js'
+import type { ChatModel, CreateMessageRequest, ToolResultBlockParam } from '../api/types.js'
 import { extractFileIds, getFileErrorCode, isRetryableApiError } from '../api/errors.js'
 import {
   cancelUpload,
@@ -11,6 +11,8 @@ import {
   uploadAttachment,
   useUploads,
 } from '../attachments.js'
+import { executeClientTool } from '../memory/execute.js'
+import { MAX_TOOL_ROUNDS } from '../memory/limits.js'
 import { useSettings } from '../settings.js'
 import { appendBranch, getVisibleMessages, normalizeSession, selectVersion } from './branches.js'
 import * as db from './db.js'
@@ -27,8 +29,10 @@ import {
   canContinueReply,
   getContextRounds,
   settleReply,
+  toAssistantParam,
   toRequestMessages,
 } from './reply.js'
+import { ToolCallCollector } from './toolCalls.js'
 import {
   toSessionSummary,
   type AssistantMessage,
@@ -983,6 +987,8 @@ const waitForRetry = (attempt: number, signal: AbortSignal) =>
  * 请求并消费流：先补齐附件的 serverId，再发请求；流式增量按动画帧刷新内存，完成、失败或停止后落盘。
  * 补传失败时回复记为 upload 错误，可重试。
  * 服务端判定 file_id 失效时重新补传后重发，退避重试且次数有上限，超过则按原始报错收尾。
+ * 模型发起客户端工具调用时按轮执行：本地执行工具、把 assistant(tool_use) 与 user(tool_result) 追加到
+ * 请求里再发一次，内容继续追加到同一条回复；工具往返只存在于内存，不写进会话数据。
  */
 const streamReply = async (sessionId: string, initial: AssistantMessage, request: Request) => {
   const controller = new AbortController()
@@ -1014,46 +1020,108 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         reply = { ...reply, latestReminder }
         updateReply(sessionId, reply)
         persist(sessionId)
-        const messages = toRequestMessages(
+        let messages = toRequestMessages(
           prepared.history,
           prepared.question,
           prepared.prefix,
           initial.thinking ?? false,
           latestReminder
         )
-        const events = streamMessage(
-          useSettings.getState().apiKey ?? '',
-          {
-            model: initial.model ?? MODEL,
-            system: SYSTEM_PROMPT,
-            messages,
-            thinking: { type: initial.thinking ? 'enabled' : 'disabled' },
-            safety_check: SAFETY_CHECK,
-            tools: serverTools(initial.search ?? false),
-            ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
-          },
-          controller.signal
-        )
-        const blockIndexes = new Map<number, number>()
-        for await (const event of events) {
-          receivedContent ||= event.type === 'content_block_start'
-          if (
-            event.type === 'message_delta' &&
-            (event.delta.stop_reason === 'end_turn' || event.delta.stop_reason === 'max_tokens') &&
-            event.delta.title?.trim() &&
-            titleRequests.has(controller) &&
-            !controller.signal.aborted &&
-            !get().importingHistory
-          ) {
-            const title = event.delta.title.trim()
-            updateSession(sessionId, (session) => (session.title ? session : { ...session, title }))
-            titleRequests.delete(controller)
+        // 全部轮次复用同一个 system 与 tools，保证缓存前缀一致。
+        const body: Omit<CreateMessageRequest, 'messages'> = {
+          model: initial.model ?? MODEL,
+          system: SYSTEM_PROMPT,
+          thinking: { type: initial.thinking ? 'enabled' : 'disabled' },
+          safety_check: SAFETY_CHECK,
+          tools: serverTools(initial.search ?? false),
+          ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
+        }
+        /** 已执行过工具的轮数；超过上限后只回错误结果，再发最后一次请求收尾 */
+        let rounds = 0
+        let lastRound = false
+        for (;;) {
+          throwIfAborted(controller.signal)
+          const collector = new ToolCallCollector()
+          const roundStart = reply.blocks.length
+          const blockIndexes = new Map<number, number>()
+          try {
+            for await (const event of streamMessage(
+              useSettings.getState().apiKey ?? '',
+              { ...body, messages },
+              controller.signal
+            )) {
+              collector.feed(event)
+              receivedContent ||= event.type === 'content_block_start'
+              if (
+                event.type === 'message_delta' &&
+                (event.delta.stop_reason === 'end_turn' ||
+                  event.delta.stop_reason === 'max_tokens') &&
+                event.delta.title?.trim() &&
+                titleRequests.has(controller) &&
+                !controller.signal.aborted &&
+                !get().importingHistory
+              ) {
+                const title = event.delta.title.trim()
+                updateSession(sessionId, (session) =>
+                  session.title ? session : { ...session, title }
+                )
+                titleRequests.delete(controller)
+              }
+              reply = applyEvent(reply, event, Date.now(), blockIndexes)
+              if (document.visibilityState === 'hidden') {
+                flush()
+              } else {
+                frame ||= requestAnimationFrame(flush)
+              }
+            }
+          } catch (error) {
+            // 已收到 stop_reason: tool_use 只是缺结尾的 message_stop：这一轮按正常结束处理，继续执行工具。
+            if (!(error instanceof ApiError && error.kind === 'interrupted')) {
+              throw error
+            }
+            if (reply.stopReason !== 'tool_use') {
+              throw error
+            }
           }
-          reply = applyEvent(reply, event, Date.now(), blockIndexes)
-          if (document.visibilityState === 'hidden') {
-            flush()
+          if (reply.stopReason !== 'tool_use' || collector.calls.length === 0 || lastRound) {
+            break
+          }
+          // 已执行过工具，出错后不得整体重发。
+          receivedContent = true
+          const overLimit = rounds >= MAX_TOOL_ROUNDS
+          const results: ToolResultBlockParam[] = []
+          for (const call of collector.calls) {
+            throwIfAborted(controller.signal)
+            const result = overLimit
+              ? { content: '已达调用上限，请直接回答', is_error: true }
+              : await executeClientTool(call)
+            results.push({
+              type: 'tool_result',
+              tool_use_id: call.id,
+              content: result.content,
+              ...(result.is_error ? { is_error: true } : {}),
+            })
+          }
+          const assistant = toAssistantParam(
+            { ...reply, blocks: reply.blocks.slice(roundStart) },
+            true,
+            initial.thinking ?? false
+          )
+          assistant.content.push(
+            ...collector.calls.map((call) => ({
+              type: 'tool_use' as const,
+              id: call.id,
+              name: call.name,
+              input: call.input,
+            }))
+          )
+          messages = [...messages, assistant, { role: 'user', content: results }]
+          // 清掉上一轮的结束原因：下一轮若在 message_delta 之前中断，不能被当成正常结束。
+          reply = { ...reply, stopReason: undefined, stopDetails: undefined }
+          if (overLimit) {
+            lastRound = true
           } else {
-            frame ||= requestAnimationFrame(flush)
+            rounds += 1
           }
         }
         reply = settleReply(reply, 'done', Date.now())
