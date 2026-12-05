@@ -118,6 +118,7 @@ export const zh = {
   memoryDeleteFileConfirm: '删除文件 {path} 及其全部记忆？删除后无法恢复。',
   memoryDeleteFailed: '删除失败，请重试',
   memorySensitiveBadge: '敏感',
+  replyToolLoopNoAnswer: '工具调用没有返回回答，请重新生成。',
   avatarMenuSettingsDialogThemeItemLabel: '主题',
   avatarMenuSettingsDialogThemeSelectLightOption: '浅色',
   avatarMenuSettingsDialogThemeSelectDarkOption: '深色',

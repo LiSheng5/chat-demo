@@ -19,8 +19,9 @@ export const isValidMemoryPath = (path: string): boolean => {
  */
 export const sanitizeText = (text: string, maxChars: number): string =>
   text
+    // 先剥标签再折叠空白：标签内允许换行与空格，否则 `</memory\n>` 会漏过。
+    .replace(/<\s*\/?\s*memory\s*>/gi, '')
     .replace(/[\p{Cc}]/gu, ' ')
-    .replace(/<\/?memory>/gi, '')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, maxChars)
@@ -149,7 +150,8 @@ export const parseUpdateInput = (
       path,
       text,
       ...(isNonEmptyString(id) ? { id } : {}),
-      ...(sensitive ? { sensitive } : {}),
+      // 显式传入的 false 也要保留：replace 靠它把误标的条目改回非敏感。
+      ...(typeof raw.sensitive === 'boolean' ? { sensitive } : {}),
       ...(description ? { description } : {}),
       ...(aliases.length > 0 ? { aliases } : {}),
     })

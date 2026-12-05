@@ -362,7 +362,8 @@ export const applyMemoryOps = async (
             lines[index] = {
               ...line,
               text: op.text ?? line.text,
-              sensitive: op.sensitive === true ? true : line.sensitive,
+              // 未传 sensitive 时保持原值；显式 false 允许把误标的条目改回非敏感。
+              sensitive: op.sensitive ?? line.sensitive,
             }
             file.lines = lines
           } else {

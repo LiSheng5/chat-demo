@@ -128,6 +128,7 @@ export const en = {
   memoryDeleteFileConfirm: 'Delete {path} and all memory in it? This cannot be undone.',
   memoryDeleteFailed: 'Delete failed. Please try again.',
   memorySensitiveBadge: 'Sensitive',
+  replyToolLoopNoAnswer: 'The tool call returned no answer. Please regenerate.',
   avatarMenuSettingsDialogThemeItemLabel: 'Theme',
   avatarMenuSettingsDialogThemeSelectLightOption: 'Light',
   avatarMenuSettingsDialogThemeSelectDarkOption: 'Dark',

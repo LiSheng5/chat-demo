@@ -31,6 +31,7 @@ import {
   applyEvent,
   canContinueReply,
   getContextRounds,
+  getReplyText,
   settleReply,
   toAssistantParam,
   toRequestMessages,
@@ -1155,7 +1156,15 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             rounds += 1
           }
         }
-        reply = settleReply(reply, 'done', Date.now())
+        // 工具往返收尾却没有正文（如超限后模型仍只回工具调用）：按出错收尾，用户可重新生成。
+        reply =
+          reply.stopReason === 'tool_use' && getReplyText(reply) === ''
+            ? settleReply(reply, 'error', Date.now(), {
+                kind: 'protocol',
+                message: '',
+                localMessage: { key: 'replyToolLoopNoAnswer' },
+              })
+            : settleReply(reply, 'done', Date.now())
         break
       } catch (error) {
         if (controller.signal.aborted) {
