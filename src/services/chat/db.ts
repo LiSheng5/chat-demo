@@ -1,8 +1,11 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
+import { MAX_FILES, MAX_LINES_PER_FILE } from '../memory/limits.js'
+import type { MemoryOp } from '../memory/ops.js'
+import type { MemoryFile } from '../memory/types.js'
 import { toSessionSummary, type Session, type SessionSummary } from './types.js'
 
 /** IndexedDB 存储结构版本；新增或调整存储、索引时递增。 */
-const DB_VERSION = 11
+const DB_VERSION = 12
 
 /** 文件原件按附件的本地 id 存储，所有引用同一 id 的消息共用一份；用于缩略图、打开查看，以及没有 serverId 时补传。 */
 export type StoredFile = {
@@ -29,6 +32,8 @@ interface ChatDB extends DBSchema {
    */
   sessionsStaging: { key: string; value: Session }
   filesStaging: { key: string; value: StoredFile }
+  /** 跨会话的记忆文件；独立于会话，删除或导入对话都不影响它 */
+  memories: { key: string; value: MemoryFile }
 }
 
 let dbPromise: Promise<IDBPDatabase<ChatDB>> | null = null
@@ -67,6 +72,9 @@ const getDB = () =>
         : db.createObjectStore('sessionSummaries', { keyPath: 'id' })
       if (!summaries.indexNames.contains('fileIds')) {
         summaries.createIndex('fileIds', 'fileIds', { multiEntry: true })
+      }
+      if (!db.objectStoreNames.contains('memories')) {
+        db.createObjectStore('memories', { keyPath: 'path' })
       }
     },
   }).catch((error: unknown) => {
@@ -263,6 +271,163 @@ export const commitStaging = async (): Promise<SessionSummary[]> => {
   await Promise.all([move('sessionsStaging', 'sessions'), move('filesStaging', 'files'), tx.done])
   // 直接返回本次提交的列表，调用方无需在替换成功后再发起可能失败的读取。
   return summaries
+}
+
+/** 文件内唯一的条目 id：l_ + 6 位随机。 */
+const createLineId = (file: MemoryFile) => {
+  const ids = new Set(file.lines.map((line) => line.id))
+  let id = ''
+  do {
+    id = `l_${Math.random().toString(36).slice(2, 8).padEnd(6, '0')}`
+  } while (ids.has(id))
+  return id
+}
+
+export const loadMemories = async (): Promise<MemoryFile[]> => (await getDB()).getAll('memories')
+
+/**
+ * 在一个事务里应用一批记忆操作：涉及的每个路径只读一次、改完统一写回，version +1 并刷新 updatedAt。
+ * id 不存在、重复、超限的操作跳过并记下原因（并发下 id 不存在是常见情况，不是异常）；
+ * 事务内异常整体回滚。
+ */
+export const applyMemoryOps = async (
+  ops: MemoryOp[]
+): Promise<{ applied: number; skipped: string[] }> => {
+  const skipped: string[] = []
+  let applied = 0
+  const tx = (await getDB()).transaction('memories', 'readwrite')
+  await Promise.all([
+    (async () => {
+      try {
+        const store = tx.store
+        const working = new Map<string, MemoryFile | null>()
+        const changed = new Set<string>()
+        const now = Date.now()
+        let fileCount = await store.count()
+        const read = async (path: string) => {
+          if (!working.has(path)) {
+            working.set(path, (await store.get(path)) ?? null)
+          }
+          return working.get(path) ?? null
+        }
+        for (const op of ops) {
+          const file = await read(op.path)
+          if (op.op === 'add') {
+            const text = op.text ?? ''
+            let target = file
+            if (!target) {
+              if (fileCount >= MAX_FILES) {
+                skipped.push('记忆文件数已达上限')
+                continue
+              }
+              target = {
+                path: op.path,
+                description: op.description ?? op.path,
+                aliases: op.aliases ?? [],
+                lines: [],
+                version: 0,
+                updatedAt: now,
+              }
+              working.set(op.path, target)
+              fileCount += 1
+            }
+            if (target.lines.some((line) => line.text.trim() === text.trim())) {
+              skipped.push('重复')
+              continue
+            }
+            if (target.lines.length >= MAX_LINES_PER_FILE) {
+              skipped.push('超过行数上限')
+              continue
+            }
+            target.lines = [
+              ...target.lines,
+              { id: createLineId(target), text, sensitive: op.sensitive === true, createdAt: now },
+            ]
+            changed.add(op.path)
+            applied += 1
+            continue
+          }
+          if (!file) {
+            skipped.push('id 不存在')
+            continue
+          }
+          const index = file.lines.findIndex((line) => line.id === op.id)
+          if (index < 0) {
+            skipped.push('id 不存在')
+            continue
+          }
+          if (op.op === 'replace') {
+            const line = file.lines[index]
+            const lines = [...file.lines]
+            lines[index] = {
+              ...line,
+              text: op.text ?? line.text,
+              sensitive: op.sensitive === true ? true : line.sensitive,
+            }
+            file.lines = lines
+          } else {
+            file.lines = file.lines.filter((line) => line.id !== op.id)
+          }
+          changed.add(op.path)
+          applied += 1
+        }
+        for (const path of changed) {
+          const file = working.get(path)
+          if (!file) {
+            continue
+          }
+          if (file.lines.length === 0) {
+            await store.delete(path)
+            continue
+          }
+          await store.put({ ...file, version: file.version + 1, updatedAt: now })
+        }
+      } catch (error) {
+        abortTransaction(tx)
+        throw error
+      }
+    })(),
+    tx.done,
+  ])
+  return { applied, skipped }
+}
+
+/** 管理界面删除单条记忆；文件被删空时连同文件一起删除。 */
+export const deleteMemoryLine = async (path: string, id: string): Promise<void> => {
+  const tx = (await getDB()).transaction('memories', 'readwrite')
+  await Promise.all([
+    (async () => {
+      try {
+        const file = await tx.store.get(path)
+        if (!file) {
+          return
+        }
+        const lines = file.lines.filter((line) => line.id !== id)
+        if (lines.length === file.lines.length) {
+          return
+        }
+        if (lines.length === 0) {
+          await tx.store.delete(path)
+          return
+        }
+        await tx.store.put({ ...file, lines, version: file.version + 1, updatedAt: Date.now() })
+      } catch (error) {
+        abortTransaction(tx)
+        throw error
+      }
+    })(),
+    tx.done,
+  ])
+}
+
+export const deleteMemoryFile = async (path: string): Promise<void> => {
+  const tx = (await getDB()).transaction('memories', 'readwrite')
+  await Promise.all([tx.store.delete(path), tx.done])
+}
+
+export const clearMemories = async (): Promise<void> => {
+  const tx = (await getDB()).transaction('memories', 'readwrite')
+  await Promise.all([tx.store.clear(), tx.done])
 }
 
 /** 本地存储失败不打断对话，只在控制台留痕 */
