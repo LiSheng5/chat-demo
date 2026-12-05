@@ -20,7 +20,12 @@ import {
 import * as db from '../../services/chat/db.js'
 import { useIsMobile } from '../../app/viewport.js'
 import { useChatStore } from '../../services/chat/store.js'
-import { afterMemoryWrite, reloadMemory, useMemory } from '../../services/memory/store.js'
+import {
+  afterMemoryWrite,
+  ensureMemoryLoaded,
+  reloadMemory,
+  useMemory,
+} from '../../services/memory/store.js'
 import { regionCodes, getRegionName, provinces } from '../../services/location.js'
 import {
   isChineseBrowser,
@@ -628,6 +633,10 @@ const MemorySettings = () => {
   const files = useMemory((state) => state.files)
   const [turningOff, setTurningOff] = useState(false)
   const [managing, setManaging] = useState(false)
+  // 记忆只在发过请求时才会加载；进入分组先加载，关闭开关时才能判断是否已有记忆。
+  useEffect(() => {
+    void ensureMemoryLoaded()
+  }, [])
   // 客户端工具与智能搜索同时声明时服务端要求开启思考模式，否则本次不声明记忆工具。
   const needsThinking = search && !thinking
   return (
