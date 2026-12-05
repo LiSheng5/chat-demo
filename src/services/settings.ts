@@ -7,7 +7,7 @@ export type Locale = 'zh-CN' | 'en-US'
 /** 主题偏好；默认跟随系统 */
 export type ThemePreference = 'light' | 'dark' | 'system'
 
-/** 本机设置，存 localStorage：API Key、语言、主题、位置、朗读音色、深度思考与智能搜索开关、侧边栏收起状态 */
+/** 本机设置，存 localStorage：API Key、语言、主题、位置、朗读音色、深度思考与智能搜索开关、记忆开关、侧边栏收起状态 */
 type Settings = {
   apiKey: string | null
   locale: Locale
@@ -16,6 +16,10 @@ type Settings = {
   ttsVoice: TtsVoice
   thinking: boolean
   search: boolean
+  /** 是否允许助手读取与写入记忆；关闭时请求与改动前完全一致 */
+  memoryEnabled: boolean
+  /** 是否允许保存敏感话题的记忆；关闭时敏感条目不注入、不返回 */
+  memorySensitive: boolean
   siderCollapsed: boolean
 }
 
@@ -27,6 +31,8 @@ const KEYS = {
   ttsVoice: 'chat-demo:tts-voice',
   thinking: 'chat-demo:thinking',
   search: 'chat-demo:search',
+  memoryEnabled: 'chat-demo:memory-enabled',
+  memorySensitive: 'chat-demo:memory-sensitive',
   siderCollapsed: 'chat-demo:sider-collapsed',
 } as const
 
@@ -95,6 +101,8 @@ export const useSettings = create<Settings>(() => ({
   ttsVoice: initialTtsVoice(),
   thinking: read(KEYS.thinking) === 'true',
   search: read(KEYS.search) === 'true',
+  memoryEnabled: read(KEYS.memoryEnabled) === 'true',
+  memorySensitive: read(KEYS.memorySensitive) === 'true',
   siderCollapsed: read(KEYS.siderCollapsed) === 'true',
 }))
 
@@ -132,6 +140,17 @@ export const setThinking = (thinking: boolean) => {
 export const setSearch = (search: boolean) => {
   write(KEYS.search, String(search))
   useSettings.setState({ search })
+}
+
+/** 记忆默认关闭：开启后个人信息会随请求发送，并可能多出工具往返的耗时与用量。 */
+export const setMemoryEnabled = (memoryEnabled: boolean) => {
+  write(KEYS.memoryEnabled, String(memoryEnabled))
+  useSettings.setState({ memoryEnabled })
+}
+
+export const setMemorySensitive = (memorySensitive: boolean) => {
+  write(KEYS.memorySensitive, String(memorySensitive))
+  useSettings.setState({ memorySensitive })
 }
 
 export const setSiderCollapsed = (siderCollapsed: boolean) => {

@@ -185,8 +185,7 @@ export const canContinueReply = (reply: AssistantMessage): boolean => {
     return false
   }
   return (
-    reply.status === 'stopped' ||
-    (reply.status === 'done' && reply.stopReason === 'max_tokens')
+    reply.status === 'stopped' || (reply.status === 'done' && reply.stopReason === 'max_tokens')
   )
 }
 
@@ -219,8 +218,9 @@ const toUserParam = ({ content, files }: UserMessage): MessageParam => {
  *   省略历史思考后仍保留其前后正文的空行；
  * - 工具调用和结果只保留 kind 为 read_link 的块，其他历史工具块不回传；
  * - 阅读链接结果原样回传，保留 signature：服务端解密后将页面拼回该轮提问末尾；
+ * - 工具往返时由调用方传入本轮新增的块，再自行追加 tool_use 块。
  */
-const toAssistantParam = (
+export const toAssistantParam = (
   { blocks }: AssistantMessage,
   prefix = false,
   thinking = false
